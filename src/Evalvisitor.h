@@ -7,6 +7,7 @@
 #include "bigint.h"
 #include <variant>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,7 @@ public:
     std::any visitContinue_stmt(Python3Parser::Continue_stmtContext *ctx) override;
     std::any visitReturn_stmt(Python3Parser::Return_stmtContext *ctx) override;
     std::any visitCompound_stmt(Python3Parser::Compound_stmtContext *ctx) override;
+    std::any visitFuncdef(Python3Parser::FuncdefContext *ctx) override;
     std::any visitIf_stmt(Python3Parser::If_stmtContext *ctx) override;
     std::any visitWhile_stmt(Python3Parser::While_stmtContext *ctx) override;
     std::any visitSuite(Python3Parser::SuiteContext *ctx) override;
@@ -44,12 +46,20 @@ public:
     std::any visitFactor(Python3Parser::FactorContext *ctx) override;
     std::any visitAtom_expr(Python3Parser::Atom_exprContext *ctx) override;
     std::any visitAtom(Python3Parser::AtomContext *ctx) override;
+    std::any visitFormat_string(Python3Parser::Format_stringContext *ctx) override;
     std::any visitTestlist(Python3Parser::TestlistContext *ctx) override;
     std::any visitArglist(Python3Parser::ArglistContext *ctx) override;
 
 private:
     struct BreakException {};
     struct ContinueException {};
+    struct ReturnException { Value value; };
+
+    struct Function { std::vector<std::string> params; Python3Parser::SuiteContext* body{}; };
+    std::unordered_map<std::string, Function> functions;
+
+    struct CallFrame { std::unordered_map<std::string, Value> locals; std::unordered_set<std::string> param_names; };
+    std::vector<CallFrame> callstack;
 
     std::unordered_map<std::string, Value> globals;
 
@@ -65,6 +75,10 @@ private:
     static Value floordiv(const Value &a, const Value &b);
     static Value mod(const Value &a, const Value &b);
     static int compare(const Value &a, const Value &b); // -1,0,1 for a<b,==,>
+
+    // var helpers
+    Value getVar(const std::string& name);
+    void setVar(const std::string& name, const Value &v, bool is_param);
 
     // assignment helpers
     static std::vector<std::string> extractNamesFromTestlist(Python3Parser::TestlistContext *ctx);

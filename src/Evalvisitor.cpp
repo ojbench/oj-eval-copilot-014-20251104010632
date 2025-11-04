@@ -185,7 +185,7 @@ any EvalVisitor::visitExpr_stmt(Python3Parser::Expr_stmtContext *ctx){
         else if (ctx->augassign()->DIV_ASSIGN()) op = "/=";
         else if (ctx->augassign()->IDIV_ASSIGN()) op = "//=";
         else if (ctx->augassign()->MOD_ASSIGN()) op = "%=";
-        Value cur = globals[names[0]];
+        Value cur = getVar(names[0]);
         Value nv;
         if (op=="+=") nv = add(cur, rhs);
         else if (op=="-=") nv = sub(cur, rhs);
@@ -193,7 +193,7 @@ any EvalVisitor::visitExpr_stmt(Python3Parser::Expr_stmtContext *ctx){
         else if (op=="//=") nv = floordiv(cur, rhs);
         else if (op=="%=") nv = mod(cur, rhs);
         else if (op=="/=") nv = Value{ (long double)(toFloat(cur) / toFloat(rhs)) };
-        globals[names[0]] = nv;
+        setVar(names[0], nv, !callstack.empty() && callstack.back().param_names.count(names[0]));
         return nv;
     }
 
@@ -205,10 +205,10 @@ any EvalVisitor::visitExpr_stmt(Python3Parser::Expr_stmtContext *ctx){
         for (size_t li=0; li<nlists-1; ++li){
             auto names = extractNamesFromTestlist(ctx->testlist(li));
             if (names.size()==1){
-                globals[names[0]] = rhs_vals.empty()? Value{NoneType{}} : rhs_vals[0];
+                setVar(names[0], rhs_vals.empty()? Value{NoneType{}} : rhs_vals[0], !callstack.empty() && callstack.back().param_names.count(names[0]));
             }else{
                 for (size_t i=0;i<names.size() && i<rhs_vals.size();++i)
-                    if (!names[i].empty()) globals[names[i]] = rhs_vals[i];
+                    if (!names[i].empty()) setVar(names[i], rhs_vals[i], !callstack.empty() && callstack.back().param_names.count(names[i]));
             }
         }
         return Value{NoneType{}};
@@ -228,14 +228,16 @@ any EvalVisitor::visitFlow_stmt(Python3Parser::Flow_stmtContext *ctx){
 any EvalVisitor::visitBreak_stmt(Python3Parser::Break_stmtContext * /*ctx*/){ throw BreakException{}; }
 any EvalVisitor::visitContinue_stmt(Python3Parser::Continue_stmtContext * /*ctx*/){ throw ContinueException{}; }
 any EvalVisitor::visitReturn_stmt(Python3Parser::Return_stmtContext *ctx){
-    if (ctx->testlist()) return visit(ctx->testlist());
-    return Value{NoneType{}};
+    Value v = Value{NoneType{}};
+    if (ctx->testlist()) v = any_cast<Value>(visit(ctx->testlist()));
+    throw ReturnException{v};
 }
 
 any EvalVisitor::visitCompound_stmt(Python3Parser::Compound_stmtContext *ctx){
     if (ctx->if_stmt()) return visit(ctx->if_stmt());
     if (ctx->while_stmt()) return visit(ctx->while_stmt());
-    return Value{NoneType{}}; // functions not implemented
+    if (ctx->funcdef()) return visit(ctx->funcdef());
+    return Value{NoneType{}};
 }
 
 any EvalVisitor::visitIf_stmt(Python3Parser::If_stmtContext *ctx){
@@ -385,6 +387,22 @@ any EvalVisitor::visitAtom_expr(Python3Parser::Atom_exprContext *ctx){
         if (fname == "bool"){
             return Value{ args.empty()? false : isTruthy(args[0]) };
         }
+        // user-defined
+        auto itf = functions.find(fname);
+        if (itf != functions.end()){
+            const Function &fn = itf->second;
+            CallFrame frame; frame.param_names.clear();
+            for (size_t i=0;i<fn.params.size() && i<args.size(); ++i){
+                frame.locals[fn.params[i]] = args[i];
+                frame.param_names.insert(fn.params[i]);
+            }
+            callstack.push_back(std::move(frame));
+            Value ret = Value{NoneType{}};
+            try { visit(fn.body); }
+            catch (ReturnException &re){ ret = re.value; }
+            callstack.pop_back();
+            return ret;
+        }
         // unknown function: do nothing
         return Value{NoneType{}};
     }
@@ -394,9 +412,7 @@ any EvalVisitor::visitAtom_expr(Python3Parser::Atom_exprContext *ctx){
 
 any EvalVisitor::visitAtom(Python3Parser::AtomContext *ctx){
     if (ctx->NAME()){
-        auto it = globals.find(ctx->NAME()->getText());
-        if (it == globals.end()) return Value{NoneType{}};
-        return it->second;
+        return getVar(ctx->NAME()->getText());
     }
     if (ctx->NUMBER()){
         auto txt = ctx->NUMBER()->getText();
@@ -413,12 +429,11 @@ any EvalVisitor::visitAtom(Python3Parser::AtomContext *ctx){
         return Value{res};
     }
     if (ctx->OPEN_PAREN()) return visit(ctx->test());
-    // format_string not implemented
+    if (ctx->format_string()) return visit(ctx->format_string());
     return Value{NoneType{}};
 }
 
 any EvalVisitor::visitTestlist(Python3Parser::TestlistContext *ctx){
-    // when used as return value from return_stmt or arglist element, single or multiple -> last one
     vector<Value> vals; vals.reserve(ctx->test().size());
     for (auto t: ctx->test()) vals.push_back(any_cast<Value>(visit(t)));
     if (vals.size()==1) return vals[0];
@@ -432,4 +447,60 @@ any EvalVisitor::visitArglist(Python3Parser::ArglistContext *ctx){
         args.push_back(any_cast<Value>(visit(arg->test(0))));
     }
     return args;
+}
+
+any EvalVisitor::visitFuncdef(Python3Parser::FuncdefContext *ctx){
+    std::string name = ctx->NAME()->getText();
+    std::vector<std::string> params;
+    if (auto tl = ctx->parameters()->typedargslist()){
+        for (auto p : tl->tfpdef()) params.push_back(p->NAME()->getText());
+    }
+    functions[name] = Function{params, ctx->suite()};
+    return Value{NoneType{}};
+}
+
+any EvalVisitor::visitFormat_string(Python3Parser::Format_stringContext *ctx){
+    std::string res;
+    auto lits = ctx->FORMAT_STRING_LITERAL();
+    auto opens = ctx->OPEN_BRACE();
+    size_t nExpr = ctx->testlist().size();
+    // Build segments by token index: literals and expressions in original order
+    struct Seg { int idx; bool isExpr; int pos; };
+    std::vector<Seg> segs;
+    segs.reserve(lits.size() + nExpr);
+    for (size_t i=0;i<lits.size();++i){
+        segs.push_back(Seg{(int)lits[i]->getSymbol()->getTokenIndex(), false, (int)i});
+    }
+    for (size_t i=0;i<nExpr;++i){
+        segs.push_back(Seg{(int)opens[i]->getSymbol()->getTokenIndex(), true, (int)i});
+    }
+    std::sort(segs.begin(), segs.end(), [](const Seg&a, const Seg&b){ return a.idx < b.idx; });
+    for (auto &s : segs){
+        if (s.isExpr){
+            auto v = any_cast<Value>(visit(ctx->testlist(s.pos)));
+            res += toString(v);
+        } else {
+            res += lits[s.pos]->getText();
+        }
+    }
+    return Value{res};
+}
+
+// var helpers
+EvalVisitor::Value EvalVisitor::getVar(const std::string &name){
+    if (!callstack.empty()){
+        auto &frame = callstack.back();
+        auto it = frame.locals.find(name);
+        if (it!=frame.locals.end()) return it->second;
+    }
+    auto itg = globals.find(name);
+    if (itg!=globals.end()) return itg->second;
+    return Value{NoneType{}};
+}
+void EvalVisitor::setVar(const std::string &name, const Value &v, bool is_param){
+    if (!callstack.empty() && is_param){
+        callstack.back().locals[name] = v;
+        return;
+    }
+    globals[name] = v;
 }

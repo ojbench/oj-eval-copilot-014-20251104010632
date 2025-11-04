@@ -86,59 +86,38 @@ public:
 
     static void shl(BigInt &a, int k){ if (a.d.empty()) return; a.d.insert(a.d.begin(), k, 0); }
 
+    void addSmall(int x){
+        long long carry = x; size_t i=0;
+        while (carry){
+            if (i>=d.size()) d.push_back(0);
+            long long cur = d[i] + carry;
+            d[i] = (int)(cur % BASE);
+            carry = cur / BASE;
+            ++i;
+        }
+    }
+
     static std::pair<BigInt, BigInt> divmodAbs(const BigInt &a, const BigInt &b){
         // assumes |b|>0
         if (cmpAbs(a,b) < 0) return {BigInt(0), a};
-        BigInt normA=a, normB=b; normA.neg=normB.neg=false;
-        int n = (int)normA.d.size(), m=(int)normB.d.size();
-        int f = BASE / (normB.d.back()+1);
-        if (f>1){
-            BigInt tmp; mulInt(normA, f, normA); mulInt(normB, f, normB);
-        }
-        BigInt q; q.d.assign(n-m+1, 0);
-        BigInt r = normA; r.d.push_back(0); // guard digit
-        BigInt bshift;
-        for (int k=n-m; k>=0; --k){
-            long long r_hi2 = (long long)r.d[k+m] * BASE + r.d[k+m-1];
-            long long dguess = r_hi2 / normB.d[m-1];
-            if (dguess>=BASE) dguess = BASE-1;
-            // build bshift = normB * dguess << k
-            auto build_bshift = [&](long long dd){
-                bshift = BigInt(); bshift.d.assign(k,0);
-                unsigned long long carry=0ULL;
-                for (size_t i=0;i<normB.d.size();++i){
-                    unsigned __int128 cur = (unsigned __int128)normB.d[i]* (unsigned long long)dd + carry;
-                    bshift.d.push_back((int)(cur % BASE));
-                    carry = (unsigned long long)(cur / BASE);
-                }
-                if (carry) bshift.d.push_back((int)carry);
-            };
-            build_bshift(dguess);
-            while (cmpAbs(r, bshift) < 0){
-                dguess--;
-                build_bshift(dguess);
+        BigInt q; q.d.assign(a.d.size(), 0); q.neg=false;
+        BigInt r(0);
+        // process from most significant digit to least
+        for (int i=(int)a.d.size()-1; i>=0; --i){
+            // r = r * BASE + a.d[i]
+            BigInt tmp; mulInt(r, BASE, tmp); r = tmp; r.addSmall(a.d[i]);
+            // find digit t via binary search
+            int lo=0, hi=BASE-1, best=0;
+            while (lo<=hi){
+                int mid = lo + (hi-lo)/2;
+                BigInt prod; mulInt(b, mid, prod);
+                if (cmpAbs(prod, r) <= 0){ best = mid; lo = mid+1; }
+                else hi = mid-1;
             }
-            // r -= bshift
-            long long c=0;
-            for (size_t i=0;i<r.d.size();++i){
-                long long cur = (long long)r.d[i] - (i<bshift.d.size()?bshift.d[i]:0) - c;
-                if (cur<0){ cur += BASE; c=1; } else c=0;
-                r.d[i]=(int)cur;
-            }
-            r.trim(); r.d.push_back(0); // keep guard length
-            q.d[k]=(int)dguess;
+            q.d[i] = best;
+            if (best){ BigInt prod; mulInt(b, best, prod); r = subAbs(r, prod); }
         }
-        // undo normalization on remainder
-        if (f>1){
-            long long carry=0;
-            for (int i=(int)r.d.size()-1;i>=0;--i){
-                long long cur = r.d[i] + carry*BASE;
-                r.d[i] = (int)(cur / f);
-                carry = cur % f;
-            }
-            r.trim();
-        }
-        q.trim();
+        q.trim(); r.trim();
         return {q, r};
     }
 
